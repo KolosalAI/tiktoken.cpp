@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <cstdlib>
 
 // --- deps ---
 // 1) PCRE2-8 (package often named libpcre2-8)
@@ -107,12 +108,12 @@ namespace tiktoken
         return std::hash<std::thread::id>{}(std::this_thread::get_id()) % MAX_NUM_THREADS;
     }
 
-    // ========= PCRE2 tiny wrapper =========
+    // ========= PCRE2 tiny wrapper (with graceful JIT fallback) =========
     class Pcre2Regex
     {
     public:
         Pcre2Regex() : re_(nullptr), has_jit_(false) {}
-        explicit Pcre2Regex(const std::string &pattern, uint32_t options = 0) : re_(nullptr)
+        explicit Pcre2Regex(const std::string &pattern, uint32_t options = 0) : re_(nullptr), has_jit_(false)
         {
             compile(pattern, options);
         }
@@ -158,8 +159,26 @@ namespace tiktoken
                 pcre2_get_error_message(errcode, buffer, sizeof(buffer));
                 throw EncodeError("Invalid regex pattern: " + std::string(reinterpret_cast<char *>(buffer)));
             }
-            // Try JIT compile if available
-            has_jit_ = (pcre2_jit_compile(re_, PCRE2_JIT_COMPLETE) == 0);
+
+            // Decide whether to attempt JIT
+            bool want_jit = true;
+            if (const char *no_jit = std::getenv("TIKTOKEN_NO_JIT"))
+            {
+                // Any non-empty value disables JIT; commonly "1"
+                if (no_jit[0] != '\0')
+                    want_jit = false;
+            }
+
+            int jit_available = 0;
+            (void)pcre2_config(PCRE2_CONFIG_JIT, &jit_available);
+
+            has_jit_ = false;
+            if (want_jit && jit_available)
+            {
+                // Try to JIT; on any failure we silently fall back
+                int rc = pcre2_jit_compile(re_, PCRE2_JIT_COMPLETE);
+                has_jit_ = (rc == 0);
+            }
         }
 
         // Iterate matches over [begin, end)
@@ -648,9 +667,9 @@ namespace tiktoken
         std::vector<Rank> encode_single_piece(const U8 *bytes, std::size_t len) const
         {
             auto it = encoder_.find(lookup_vec(bytes, 0, len));
-            if (it != encoder_.end())
-                return {it->second};
-            return byte_pair_encode(bytes, len, encoder_);
+            if (it == encoder_.end())
+                return byte_pair_encode(bytes, len, encoder_);
+            return std::vector<Rank>{it->second};
         }
         Rank encode_single_token(const U8 *bytes, std::size_t len) const
         {
