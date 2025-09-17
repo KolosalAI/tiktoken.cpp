@@ -1,0 +1,2 @@
+timestamp,run_id,impl,encoding,bpe_file,text_file,iters,text_bytes,total_tokens,tokens_per_iter,tok_per_s,elapsed_ms,tokens_hash,py_tokens,py_hash,match
+2025-09-17T03:47:55Z,cpp-1145557156688916,cpp,cl100k_base,build/cl100k_base.tiktoken,build/bench.txt,1000,5612,2059000,2059.00,1575888.57,1306.564,e643caffcce71e0e,2033,bfa6a970cf25cfe2,0

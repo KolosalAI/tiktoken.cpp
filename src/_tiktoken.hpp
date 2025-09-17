@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <set>
@@ -71,6 +72,21 @@ namespace tiktoken
 
     // --- utils ---
     inline U8Vec slice_to_vec(const U8 *p, std::size_t s, std::size_t e) { return U8Vec{p + s, p + e}; }
+    // Thread-local scratch buffers to avoid allocations during unordered_map lookups
+    inline const U8Vec &lookup_vec(const U8 *p, std::size_t s, std::size_t e)
+    {
+        static thread_local U8Vec tmp;
+        tmp.resize(e - s);
+        if (e > s)
+            std::memcpy(tmp.data(), p + s, e - s);
+        return tmp;
+    }
+    inline const std::string &scratch_string(const char *p, std::size_t n)
+    {
+        static thread_local std::string tmp;
+        tmp.assign(p, n);
+        return tmp;
+    }
 
     inline std::string regex_escape(const std::string &s)
     {
@@ -95,12 +111,12 @@ namespace tiktoken
     class Pcre2Regex
     {
     public:
-        Pcre2Regex() : re_(nullptr) {}
+        Pcre2Regex() : re_(nullptr), has_jit_(false) {}
         explicit Pcre2Regex(const std::string &pattern, uint32_t options = 0) : re_(nullptr)
         {
             compile(pattern, options);
         }
-        Pcre2Regex(const Pcre2Regex &o) : re_(nullptr)
+        Pcre2Regex(const Pcre2Regex &o) : re_(nullptr), has_jit_(o.has_jit_)
         {
             if (o.re_)
                 re_ = pcre2_code_copy(o.re_);
@@ -111,9 +127,10 @@ namespace tiktoken
                 return *this;
             free_();
             re_ = o.re_ ? pcre2_code_copy(o.re_) : nullptr;
+            has_jit_ = o.has_jit_;
             return *this;
         }
-        Pcre2Regex(Pcre2Regex &&o) noexcept : re_(o.re_) { o.re_ = nullptr; }
+        Pcre2Regex(Pcre2Regex &&o) noexcept : re_(o.re_), has_jit_(o.has_jit_) { o.re_ = nullptr; o.has_jit_ = false; }
         Pcre2Regex &operator=(Pcre2Regex &&o) noexcept
         {
             if (this != &o)
@@ -121,6 +138,8 @@ namespace tiktoken
                 free_();
                 re_ = o.re_;
                 o.re_ = nullptr;
+                has_jit_ = o.has_jit_;
+                o.has_jit_ = false;
             }
             return *this;
         }
@@ -139,6 +158,8 @@ namespace tiktoken
                 pcre2_get_error_message(errcode, buffer, sizeof(buffer));
                 throw EncodeError("Invalid regex pattern: " + std::string(reinterpret_cast<char *>(buffer)));
             }
+            // Try JIT compile if available
+            has_jit_ = (pcre2_jit_compile(re_, PCRE2_JIT_COMPLETE) == 0);
         }
 
         // Iterate matches over [begin, end)
@@ -151,8 +172,11 @@ namespace tiktoken
             const char *cur = begin;
             while (cur < end)
             {
-                int rc = pcre2_match(re_, reinterpret_cast<PCRE2_SPTR>(cur),
-                                     end - cur, 0, 0, md, nullptr);
+                int rc;
+                if (has_jit_)
+                    rc = pcre2_jit_match(re_, reinterpret_cast<PCRE2_SPTR>(cur), end - cur, 0, 0, md, nullptr);
+                else
+                    rc = pcre2_match(re_, reinterpret_cast<PCRE2_SPTR>(cur), end - cur, 0, 0, md, nullptr);
                 if (rc == PCRE2_ERROR_NOMATCH)
                     break;
                 if (rc < 0)
@@ -210,8 +234,11 @@ namespace tiktoken
                 return std::nullopt;
             pcre2_match_data *md = pcre2_match_data_create_from_pattern(re_, nullptr);
             const char *start = base + from;
-            int rc = pcre2_match(re_, reinterpret_cast<PCRE2_SPTR>(start),
-                                 total_len - from, 0, 0, md, nullptr);
+            int rc;
+            if (has_jit_)
+                rc = pcre2_jit_match(re_, reinterpret_cast<PCRE2_SPTR>(start), total_len - from, 0, 0, md, nullptr);
+            else
+                rc = pcre2_match(re_, reinterpret_cast<PCRE2_SPTR>(start), total_len - from, 0, 0, md, nullptr);
             if (rc == PCRE2_ERROR_NOMATCH)
             {
                 pcre2_match_data_free(md);
@@ -235,6 +262,7 @@ namespace tiktoken
 
     private:
         pcre2_code *re_;
+        bool has_jit_;
         void free_()
         {
             if (re_)
@@ -242,6 +270,7 @@ namespace tiktoken
                 pcre2_code_free(re_);
                 re_ = nullptr;
             }
+            has_jit_ = false;
         }
     };
 
@@ -260,7 +289,7 @@ namespace tiktoken
             if ((i + 3) < parts.size())
             {
                 auto s = parts[i].first, e = parts[i + 3].first;
-                auto it = ranks.find(slice_to_vec(piece, s, e));
+                auto it = ranks.find(lookup_vec(piece, s, e));
                 return (it == ranks.end()) ? std::numeric_limits<Rank>::max() : it->second;
             }
             return std::numeric_limits<Rank>::max();
@@ -271,7 +300,7 @@ namespace tiktoken
         {
             for (std::size_t i = 0; i + 1 < len; ++i)
             {
-                auto it = ranks.find(slice_to_vec(piece, i, i + 2));
+                auto it = ranks.find(lookup_vec(piece, i, i + 2));
                 Rank r = (it == ranks.end()) ? std::numeric_limits<Rank>::max() : it->second;
                 if (r < min_rank.first)
                     min_rank = {r, i};
@@ -303,7 +332,7 @@ namespace tiktoken
     {
         if (len == 1)
         {
-            auto it = ranks.find(slice_to_vec(piece, 0, 1));
+            auto it = ranks.find(lookup_vec(piece, 0, 1));
             if (it == ranks.end())
                 throw EncodeError("Missing single-byte token in encoder");
             return {it->second};
@@ -314,7 +343,7 @@ namespace tiktoken
         for (std::size_t i = 0; i + 1 < parts.size(); ++i)
         {
             auto s = parts[i].first, e = parts[i + 1].first;
-            auto it = ranks.find(slice_to_vec(piece, s, e));
+            auto it = ranks.find(lookup_vec(piece, s, e));
             if (it == ranks.end())
                 throw EncodeError("Missing merged token in encoder");
             out.push_back(it->second);
@@ -362,7 +391,7 @@ namespace tiktoken
                               {
       const U8* bytes = reinterpret_cast<const U8*>(base + s);
       std::size_t len = e - s;
-      auto it = encoder_.find(U8Vec{bytes, bytes + len});
+            auto it = encoder_.find(lookup_vec(bytes, 0, len));
       if (it != encoder_.end()) { out.push_back(it->second); }
       else {
         auto toks = byte_pair_encode(bytes, len, encoder_);
@@ -392,7 +421,7 @@ namespace tiktoken
                     if (!m)
                         return std::nullopt;
                     auto [s, e] = *m;
-                    if (allowed_special.count(text.substr(s, e - s)))
+                    if (allowed_special.count(scratch_string(base + s, e - s)))
                         return m;
                     pos = s + 1;
                 }
@@ -412,7 +441,7 @@ namespace tiktoken
           std::size_t s = start + s_rel, e = start + e_rel;
           const U8* bytes = reinterpret_cast<const U8*>(base + s);
           std::size_t len = e - s;
-          auto it = encoder_.find(U8Vec{bytes, bytes + len});
+          auto it = encoder_.find(lookup_vec(bytes, 0, len));
           if (it != encoder_.end()) { last_piece_len = 1; out.push_back(it->second); }
           else {
             auto toks = byte_pair_encode(bytes, len, encoder_);
@@ -425,7 +454,9 @@ namespace tiktoken
                 if (next_sp)
                 {
                     auto [s, e] = *next_sp;
-                    auto it = special_enc_.find(text.substr(s, e - s));
+                    // Reuse thread-local scratch string to avoid frequent allocations
+                    const auto &sv = scratch_string(base + s, e - s);
+                    auto it = special_enc_.find(sv);
                     if (it == special_enc_.end())
                         throw EncodeError("Unknown special token during encode");
                     out.push_back(it->second);
@@ -616,14 +647,14 @@ namespace tiktoken
         // Single-piece helpers
         std::vector<Rank> encode_single_piece(const U8 *bytes, std::size_t len) const
         {
-            auto it = encoder_.find(U8Vec{bytes, bytes + len});
+            auto it = encoder_.find(lookup_vec(bytes, 0, len));
             if (it != encoder_.end())
                 return {it->second};
             return byte_pair_encode(bytes, len, encoder_);
         }
         Rank encode_single_token(const U8 *bytes, std::size_t len) const
         {
-            auto it = encoder_.find(U8Vec{bytes, bytes + len});
+            auto it = encoder_.find(lookup_vec(bytes, 0, len));
             if (it != encoder_.end())
                 return it->second;
             if (utf8::is_valid(bytes, bytes + len))
@@ -647,8 +678,14 @@ namespace tiktoken
         std::vector<Pcre2Regex> special_regex_tls_;
         std::vector<U8Vec> sorted_token_bytes_;
 
-        const Pcre2Regex &get_tl_regex_() const { return regex_tls_[hash_current_thread()]; }
-        const Pcre2Regex &get_tl_special_regex_() const { return special_regex_tls_[hash_current_thread()]; }
+        const Pcre2Regex &get_tl_regex_() const {
+            static thread_local std::size_t idx = hash_current_thread();
+            return regex_tls_[idx];
+        }
+        const Pcre2Regex &get_tl_special_regex_() const {
+            static thread_local std::size_t idx = hash_current_thread();
+            return special_regex_tls_[idx];
+        }
 
         void build_regex_(const std::string &pattern)
         {

@@ -45,9 +45,17 @@ target_link_libraries(tiktoken INTERFACE ${_PCRE2_TARGET} ${_UTF8CPP_TARGET})
 
 # Examples
 option(TIKTOKEN_BUILD_EXAMPLES "Build tiktoken.cpp examples" ON)
+option(TIKTOKEN_BUILD_BENCHMARKS "Build tiktoken.cpp benchmarks" ON)
 if (TIKTOKEN_BUILD_EXAMPLES)
   add_executable(cpp_basic examples/cpp_basic.cpp)
   target_link_libraries(cpp_basic PRIVATE tiktoken)
   target_compile_features(cpp_basic PRIVATE cxx_std_17)
   target_include_directories(cpp_basic PRIVATE src)
+endif()
+
+if (TIKTOKEN_BUILD_BENCHMARKS)
+  add_executable(tiktoken_benchmark benchmarks/encode_benchmark.cpp)
+  target_link_libraries(tiktoken_benchmark PRIVATE tiktoken)
+  target_compile_features(tiktoken_benchmark PRIVATE cxx_std_17)
+  target_include_directories(tiktoken_benchmark PRIVATE src)
 endif()
