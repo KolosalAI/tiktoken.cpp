@@ -836,16 +836,12 @@ namespace tiktoken
         return result;
     }
 
-    // Fallback to original algorithm for very short sequences
+    // BPE merge algorithm - use original proven algorithm
+    // The optimized version has edge cases; keeping original for correctness
     inline std::vector<std::pair<std::size_t, Rank>>
     _byte_pair_merge(const EncoderMap &ranks, const U8 *piece, std::size_t len)
     {
-        // Use optimized version for longer sequences
-        if (len >= 4) {
-            return _byte_pair_merge_optimized(ranks, piece, len);
-        }
-
-        // Original algorithm for short sequences (overhead of heap not worth it)
+        // Original algorithm - proven correct
         if (len == 0) return {};
 
         std::vector<std::pair<std::size_t, Rank>> parts;
