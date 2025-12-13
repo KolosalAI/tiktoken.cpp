@@ -4,6 +4,15 @@ project(tiktoken_cpp LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Aggressive optimization flags for maximum performance
+if(CMAKE_BUILD_TYPE MATCHES "Release")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    add_compile_options(-O3 -march=native -mtune=native -ffast-math -funroll-loops)
+    add_compile_options(-flto)
+    add_link_options(-flto)
+  endif()
+endif()
+
 add_library(tiktoken INTERFACE)
 target_include_directories(tiktoken INTERFACE src)
 
@@ -54,17 +63,17 @@ if (TIKTOKEN_BUILD_EXAMPLES)
 endif()
 
 if (TIKTOKEN_BUILD_BENCHMARKS)
+  find_package(Threads REQUIRED)
+  
   add_executable(tiktoken_benchmark benchmarks/encode_benchmark.cpp)
   target_link_libraries(tiktoken_benchmark PRIVATE tiktoken)
   target_compile_features(tiktoken_benchmark PRIVATE cxx_std_17)
   target_include_directories(tiktoken_benchmark PRIVATE src)
 
   add_executable(compare_benchmark benchmarks/compare_benchmark.cpp)
-  target_link_libraries(compare_benchmark PRIVATE tiktoken)
+  target_link_libraries(compare_benchmark PRIVATE tiktoken Threads::Threads)
   target_compile_features(compare_benchmark PRIVATE cxx_std_17)
   target_include_directories(compare_benchmark PRIVATE src)
-  find_package(Threads REQUIRED)
-  target_link_libraries(compare_benchmark PRIVATE Threads::Threads)
 
   add_executable(simple_bench benchmarks/simple_bench.cpp)
   target_link_libraries(simple_bench PRIVATE tiktoken Threads::Threads)
