@@ -702,83 +702,93 @@ namespace tiktoken
     };
 
     // ============================================================================
-    // Optimized BPE Merge using Linked-List Approach (O(n log n) instead of O(n²))
+    // Optimized BPE Merge using Linked List + Min-Heap (true O(n log n))
     // ============================================================================
 
-    // Node for linked-list BPE merge
-    struct BPENode {
-        std::size_t pos;     // Position in original byte array
-        Rank rank;           // Rank of bigram starting at this position
-        std::int32_t prev;   // Index of previous node (-1 if none)
-        std::int32_t next;   // Index of next node (-1 if none)
+    // Linked list node for BPE merge
+    struct BPEMergeNode {
+        std::size_t byte_pos;   // Position in original byte array
+        std::int32_t prev;      // Index of previous node (-1 if head)
+        std::int32_t next;      // Index of next node (-1 if tail)
+        Rank rank;              // Current rank of bigram starting here
     };
 
-    // Min-heap comparator for BPE nodes
-    struct BPEHeapCmp {
-        const std::vector<BPENode>* nodes;
-        bool operator()(std::int32_t a, std::int32_t b) const {
-            // Min-heap: smaller rank first, then smaller position (for stability)
-            const auto& na = (*nodes)[a];
-            const auto& nb = (*nodes)[b];
-            if (na.rank != nb.rank) return na.rank > nb.rank;
-            return na.pos > nb.pos;
+    // Heap entry for BPE merge
+    struct BPEHeapEntry {
+        Rank rank;
+        std::int32_t node_idx;
+
+        bool operator>(const BPEHeapEntry& o) const {
+            if (rank != o.rank) return rank > o.rank;
+            return node_idx > o.node_idx;  // Tie-break by position for determinism
         }
     };
 
     inline std::vector<std::pair<std::size_t, Rank>>
-    _byte_pair_merge_optimized(const EncoderMap &ranks, const U8 *piece, std::size_t len)
+    _byte_pair_merge(const EncoderMap &ranks, const U8 *piece, std::size_t len)
     {
         if (len == 0) return {};
         if (len == 1) return {{0, std::numeric_limits<Rank>::max()}, {1, std::numeric_limits<Rank>::max()}};
 
-        // Initialize nodes as linked list
-        std::vector<BPENode> nodes;
+        // Build linked list of byte positions
+        std::vector<BPEMergeNode> nodes;
         nodes.reserve(len + 1);
 
-        // Lookup helper with prefetching
-        auto get_bigram_rank = [&](std::size_t start, std::size_t end) -> Rank {
+        // Lookup helper
+        auto get_rank = [&](std::size_t start, std::size_t end) -> Rank {
             if (end > len) return std::numeric_limits<Rank>::max();
             auto it = ranks.find(lookup_vec(piece, start, end));
             return (it == ranks.end()) ? std::numeric_limits<Rank>::max() : it->second;
         };
 
-        // Build initial linked list and find bigram ranks
-        for (std::size_t i = 0; i < len; ++i) {
-            Rank r = (i + 1 < len) ? get_bigram_rank(i, i + 2) : std::numeric_limits<Rank>::max();
-            nodes.push_back({i, r, static_cast<std::int32_t>(i) - 1, static_cast<std::int32_t>(i) + 1});
+        // Initialize nodes (each node represents a byte position boundary)
+        for (std::size_t i = 0; i <= len; ++i) {
+            nodes.push_back({i, static_cast<std::int32_t>(i) - 1, static_cast<std::int32_t>(i) + 1,
+                             std::numeric_limits<Rank>::max()});
         }
-        // Sentinel node at end
-        nodes.push_back({len, std::numeric_limits<Rank>::max(), static_cast<std::int32_t>(len) - 1, -1});
+        nodes.back().next = -1;  // Last node has no next
 
-        // Build min-heap of valid merge candidates
-        BPEHeapCmp cmp{&nodes};
-        std::priority_queue<std::int32_t, std::vector<std::int32_t>, BPEHeapCmp> heap(cmp);
+        // Compute initial ranks for each pair and build heap
+        std::priority_queue<BPEHeapEntry, std::vector<BPEHeapEntry>, std::greater<BPEHeapEntry>> heap;
 
         for (std::size_t i = 0; i + 1 < nodes.size(); ++i) {
-            if (nodes[i].rank != std::numeric_limits<Rank>::max()) {
-                heap.push(static_cast<std::int32_t>(i));
+            // Rank for merging nodes[i] with nodes[i+1] (bigram from byte_pos[i] to byte_pos[i+2])
+            if (i + 2 <= len) {
+                std::size_t next_next = (nodes[i + 1].next >= 0) ? nodes[nodes[i + 1].next].byte_pos : len;
+                Rank r = get_rank(nodes[i].byte_pos, next_next);
+                nodes[i].rank = r;
+                if (r != std::numeric_limits<Rank>::max()) {
+                    heap.push({r, static_cast<std::int32_t>(i)});
+                }
             }
         }
 
-        // Merge loop using heap
+        // Merge loop
         while (!heap.empty()) {
-            std::int32_t idx = heap.top();
+            auto [rank, idx] = heap.top();
             heap.pop();
 
-            BPENode& node = nodes[idx];
+            BPEMergeNode& node = nodes[idx];
 
-            // Skip if node was already merged (check via next pointer validity)
-            if (node.next < 0 || static_cast<std::size_t>(node.next) >= nodes.size()) continue;
+            // Skip if node was deleted or rank is stale
+            if (node.next < 0) continue;
+            if (node.rank != rank) continue;
 
-            BPENode& next_node = nodes[node.next];
+            // Get next node to merge with
+            std::int32_t next_idx = node.next;
+            BPEMergeNode& next_node = nodes[next_idx];
 
-            // Verify the rank is still valid (might have changed)
-            Rank current_rank = get_bigram_rank(node.pos, next_node.next >= 0 ? nodes[next_node.next].pos : len);
-            if (current_rank != node.rank) {
-                // Rank changed, re-add with updated rank if still valid
+            // Check if next_node is still valid
+            if (next_node.prev != idx) continue;  // Already merged
+
+            // Verify rank: bigram spans from node.byte_pos to nodes[next_node.next].byte_pos
+            std::size_t end_pos = (next_node.next >= 0) ? nodes[next_node.next].byte_pos : len;
+            Rank current_rank = get_rank(node.byte_pos, end_pos);
+            if (current_rank != rank) {
+                // Rank changed, update and re-add if still valid
+                node.rank = current_rank;
                 if (current_rank != std::numeric_limits<Rank>::max()) {
-                    node.rank = current_rank;
-                    heap.push(idx);
+                    heap.push({current_rank, idx});
                 }
                 continue;
             }
@@ -789,23 +799,18 @@ namespace tiktoken
                 nodes[next_node.next].prev = idx;
             }
 
-            // Mark removed node
-            next_node.prev = -2; // Special marker for removed
+            // Mark next_node as deleted
+            next_node.prev = -2;
             next_node.next = -2;
 
-            // Update rank for merged node
-            std::size_t new_end = (node.next >= 0) ? nodes[node.next].pos : len;
-            if (node.next >= 0 && nodes[node.next].next >= 0) {
-                new_end = nodes[nodes[node.next].next].pos;
-            }
-
-            // Calculate new bigram rank after merge
+            // Update rank for merged node (new bigram spans to nodes[node.next.next])
             if (node.next >= 0) {
-                std::size_t bigram_end = nodes[node.next].next >= 0 ?
-                    nodes[nodes[node.next].next].pos : len;
-                node.rank = get_bigram_rank(node.pos, bigram_end);
-                if (node.rank != std::numeric_limits<Rank>::max()) {
-                    heap.push(idx);
+                std::size_t new_end = (nodes[node.next].next >= 0) ?
+                    nodes[nodes[node.next].next].byte_pos : len;
+                Rank new_rank = get_rank(node.byte_pos, new_end);
+                node.rank = new_rank;
+                if (new_rank != std::numeric_limits<Rank>::max()) {
+                    heap.push({new_rank, idx});
                 }
             } else {
                 node.rank = std::numeric_limits<Rank>::max();
@@ -813,76 +818,74 @@ namespace tiktoken
 
             // Update previous node's rank
             if (node.prev >= 0) {
-                BPENode& prev_node = nodes[node.prev];
-                prev_node.rank = get_bigram_rank(prev_node.pos, new_end);
-                if (prev_node.rank != std::numeric_limits<Rank>::max()) {
-                    heap.push(node.prev);
+                BPEMergeNode& prev_node = nodes[node.prev];
+                std::size_t prev_end = (node.next >= 0) ? nodes[node.next].byte_pos : len;
+                Rank prev_rank = get_rank(prev_node.byte_pos, prev_end);
+                prev_node.rank = prev_rank;
+                if (prev_rank != std::numeric_limits<Rank>::max()) {
+                    heap.push({prev_rank, node.prev});
                 }
             }
         }
 
-        // Collect remaining nodes
+        // Collect remaining nodes by traversing the linked list
         std::vector<std::pair<std::size_t, Rank>> result;
-        result.reserve(len); // Upper bound
+        result.reserve(len);  // Upper bound
 
-        std::int32_t current = 0;
-        while (current >= 0 && static_cast<std::size_t>(current) < nodes.size()) {
-            if (nodes[current].prev != -2) { // Not removed
-                result.emplace_back(nodes[current].pos, nodes[current].rank);
-            }
-            current = nodes[current].next;
+        std::int32_t curr = 0;
+        while (curr >= 0) {
+            result.emplace_back(nodes[curr].byte_pos, std::numeric_limits<Rank>::max());
+            curr = nodes[curr].next;
         }
 
         return result;
     }
 
-    // BPE merge algorithm - use original proven algorithm
-    // The optimized version has edge cases; keeping original for correctness
+    // Simple O(n²) BPE for small pieces - lower overhead beats O(n log n) for n < 32
     inline std::vector<std::pair<std::size_t, Rank>>
-    _byte_pair_merge(const EncoderMap &ranks, const U8 *piece, std::size_t len)
+    _byte_pair_merge_small(const EncoderMap &ranks, const U8 *piece, std::size_t len)
     {
-        // Original algorithm - proven correct
         if (len == 0) return {};
+        if (len == 1) return {{0, std::numeric_limits<Rank>::max()}, {1, std::numeric_limits<Rank>::max()}};
 
-        std::vector<std::pair<std::size_t, Rank>> parts;
-        parts.reserve(len + 1);
+        // Use fixed-size array for small inputs to avoid heap allocation
+        std::size_t parts[66];  // Max len is 64, plus sentinel
+        std::size_t num_parts = len + 1;
+        for (std::size_t i = 0; i <= len; ++i) parts[i] = i;
 
-        auto get_pair_rank = [&](std::size_t i) -> Rank {
-            if ((i + 3) < parts.size()) {
-                auto s = parts[i].first, e = parts[i + 3].first;
-                auto it = ranks.find(lookup_vec(piece, s, e));
-                return (it == ranks.end()) ? std::numeric_limits<Rank>::max() : it->second;
-            }
-            return std::numeric_limits<Rank>::max();
+        auto get_rank = [&](std::size_t i) -> Rank {
+            if (i + 2 >= num_parts) return std::numeric_limits<Rank>::max();
+            auto it = ranks.find(lookup_vec(piece, parts[i], parts[i + 2]));
+            return (it == ranks.end()) ? std::numeric_limits<Rank>::max() : it->second;
         };
 
-        std::pair<Rank, std::size_t> min_rank{std::numeric_limits<Rank>::max(), std::numeric_limits<std::size_t>::max()};
-        if (len >= 2) {
-            for (std::size_t i = 0; i + 1 < len; ++i) {
-                auto it = ranks.find(lookup_vec(piece, i, i + 2));
-                Rank r = (it == ranks.end()) ? std::numeric_limits<Rank>::max() : it->second;
-                if (r < min_rank.first)
-                    min_rank = {r, i};
-                parts.emplace_back(i, r);
-            }
-        }
-        parts.emplace_back(len - 1, std::numeric_limits<Rank>::max());
-        parts.emplace_back(len, std::numeric_limits<Rank>::max());
+        while (num_parts > 2) {
+            Rank min_rank = std::numeric_limits<Rank>::max();
+            std::size_t min_idx = 0;
 
-        while (min_rank.first != std::numeric_limits<Rank>::max()) {
-            std::size_t i = min_rank.second;
-            if (i > 0)
-                parts[i - 1].second = get_pair_rank(i - 1);
-            parts[i].second = get_pair_rank(i);
-            parts.erase(parts.begin() + static_cast<std::ptrdiff_t>(i + 1));
-            min_rank = {std::numeric_limits<Rank>::max(), std::numeric_limits<std::size_t>::max()};
-            for (std::size_t j = 0; j + 1 < parts.size(); ++j) {
-                Rank r = parts[j].second;
-                if (r < min_rank.first)
-                    min_rank = {r, j};
+            for (std::size_t i = 0; i + 2 < num_parts; ++i) {
+                Rank r = get_rank(i);
+                if (r < min_rank) {
+                    min_rank = r;
+                    min_idx = i;
+                }
             }
+
+            if (min_rank == std::numeric_limits<Rank>::max()) break;
+
+            // Remove element at min_idx + 1 by shifting
+            for (std::size_t i = min_idx + 1; i + 1 < num_parts; ++i) {
+                parts[i] = parts[i + 1];
+            }
+            --num_parts;
         }
-        return parts;
+
+        std::vector<std::pair<std::size_t, Rank>> result;
+        result.reserve(num_parts);
+        for (std::size_t i = 0; i < num_parts; ++i) {
+            result.emplace_back(parts[i], std::numeric_limits<Rank>::max());
+        }
+        return result;
     }
 
     inline std::vector<Rank> byte_pair_encode(const U8 *piece, std::size_t len, const EncoderMap &ranks)
@@ -897,14 +900,22 @@ namespace tiktoken
         }
 
         // Fast path: check if entire piece is in vocabulary
-        if (len <= 16) { // Typical token length
+        if (len <= 24) { // Typical token length - increased threshold
             auto it = ranks.find(lookup_vec(piece, 0, len));
             if (it != ranks.end()) {
                 return {it->second};
             }
         }
 
-        auto parts = _byte_pair_merge(ranks, piece, len);
+        // Choose algorithm based on piece length
+        // Small pieces: O(n²) is faster due to lower overhead
+        // Large pieces: O(n log n) heap-based is faster
+        std::vector<std::pair<std::size_t, Rank>> parts;
+        if (len <= 64) {
+            parts = _byte_pair_merge_small(ranks, piece, len);
+        } else {
+            parts = _byte_pair_merge(ranks, piece, len);
+        }
 
         std::vector<Rank> out;
         out.reserve(parts.size());
