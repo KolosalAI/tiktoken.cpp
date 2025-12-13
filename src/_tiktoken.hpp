@@ -1,14 +1,21 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <future>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <queue>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <condition_variable>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -22,6 +29,49 @@
 #endif
 #include <pcre2.h>
 #include <utf8.h>
+
+// ============================================================================
+// SIMD Detection and Intrinsics
+// ============================================================================
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    #define TIKTOKEN_X86 1
+    #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+        #define TIKTOKEN_SSE2 1
+        #include <emmintrin.h>
+    #endif
+    #if defined(__AVX2__)
+        #define TIKTOKEN_AVX2 1
+        #include <immintrin.h>
+    #endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    #define TIKTOKEN_ARM64 1
+    #if defined(__ARM_NEON) || defined(_M_ARM64)
+        #define TIKTOKEN_NEON 1
+        #include <arm_neon.h>
+    #endif
+#endif
+
+// Prefetch hints
+#if defined(__GNUC__) || defined(__clang__)
+    #define TIKTOKEN_PREFETCH(addr) __builtin_prefetch(addr, 0, 3)
+    #define TIKTOKEN_PREFETCH_WRITE(addr) __builtin_prefetch(addr, 1, 3)
+    #define TIKTOKEN_LIKELY(x) __builtin_expect(!!(x), 1)
+    #define TIKTOKEN_UNLIKELY(x) __builtin_expect(!!(x), 0)
+    #define TIKTOKEN_FORCE_INLINE __attribute__((always_inline)) inline
+#elif defined(_MSC_VER)
+    #include <intrin.h>
+    #define TIKTOKEN_PREFETCH(addr) _mm_prefetch((const char*)(addr), _MM_HINT_T0)
+    #define TIKTOKEN_PREFETCH_WRITE(addr) _mm_prefetch((const char*)(addr), _MM_HINT_T0)
+    #define TIKTOKEN_LIKELY(x) (x)
+    #define TIKTOKEN_UNLIKELY(x) (x)
+    #define TIKTOKEN_FORCE_INLINE __forceinline
+#else
+    #define TIKTOKEN_PREFETCH(addr) ((void)0)
+    #define TIKTOKEN_PREFETCH_WRITE(addr) ((void)0)
+    #define TIKTOKEN_LIKELY(x) (x)
+    #define TIKTOKEN_UNLIKELY(x) (x)
+    #define TIKTOKEN_FORCE_INLINE inline
+#endif
 
 namespace tiktoken
 {
@@ -45,23 +95,182 @@ namespace tiktoken
         explicit EncodeError(const std::string &m) : std::runtime_error("Could not encode string: " + m) {}
     };
 
-    // --------- hashing for vector<uint8_t> keys ---------
+    // ============================================================================
+    // Optimized Hash Functions using wyhash-inspired algorithm
+    // ============================================================================
+    namespace detail {
+        // Fast multiply-mix for hashing (wyhash-inspired)
+        TIKTOKEN_FORCE_INLINE std::uint64_t wymix(std::uint64_t a, std::uint64_t b) noexcept {
+            #if defined(__SIZEOF_INT128__)
+                __uint128_t r = static_cast<__uint128_t>(a) * b;
+                return static_cast<std::uint64_t>(r ^ (r >> 64));
+            #else
+                // Fallback: use 64-bit multiplication
+                std::uint64_t ha = a >> 32, la = static_cast<std::uint32_t>(a);
+                std::uint64_t hb = b >> 32, lb = static_cast<std::uint32_t>(b);
+                std::uint64_t rh = ha * hb, rl = la * lb;
+                std::uint64_t rm0 = ha * lb, rm1 = hb * la;
+                std::uint64_t t = rl + (rm0 << 32);
+                std::uint64_t c = t < rl;
+                std::uint64_t lo = t + (rm1 << 32);
+                c += lo < t;
+                std::uint64_t hi = rh + (rm0 >> 32) + (rm1 >> 32) + c;
+                return lo ^ hi;
+            #endif
+        }
+
+        // Read 8 bytes as little-endian uint64
+        TIKTOKEN_FORCE_INLINE std::uint64_t read64_le(const U8* p) noexcept {
+            std::uint64_t v;
+            std::memcpy(&v, p, 8);
+            #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                v = __builtin_bswap64(v);
+            #endif
+            return v;
+        }
+
+        // Read 4 bytes as little-endian uint32
+        TIKTOKEN_FORCE_INLINE std::uint32_t read32_le(const U8* p) noexcept {
+            std::uint32_t v;
+            std::memcpy(&v, p, 4);
+            #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                v = __builtin_bswap32(v);
+            #endif
+            return v;
+        }
+    }
+
+    // Optimized wyhash-based hash for byte vectors
     struct VecU8Hash
     {
+        static constexpr std::uint64_t SECRET0 = 0xa0761d6478bd642full;
+        static constexpr std::uint64_t SECRET1 = 0xe7037ed1a0b428dbull;
+        static constexpr std::uint64_t SECRET2 = 0x8ebc6af09c88c6e3ull;
+        static constexpr std::uint64_t SECRET3 = 0x589965cc75374cc3ull;
+
         std::size_t operator()(const U8Vec &v) const noexcept
         {
-            std::size_t h = 1469598103934665603ULL;
-            for (auto b : v)
-            {
-                h ^= static_cast<std::size_t>(b);
-                h *= 1099511628211ULL;
+            return hash_bytes(v.data(), v.size());
+        }
+
+        TIKTOKEN_FORCE_INLINE static std::size_t hash_bytes(const U8* data, std::size_t len) noexcept {
+            std::uint64_t seed = SECRET0;
+            const U8* p = data;
+
+            if (TIKTOKEN_LIKELY(len <= 16)) {
+                if (TIKTOKEN_LIKELY(len >= 4)) {
+                    // 4-16 bytes: read first and last 4 bytes
+                    std::uint64_t a = detail::read32_le(p);
+                    std::uint64_t b = detail::read32_le(p + len - 4);
+                    return static_cast<std::size_t>(detail::wymix(a ^ SECRET1, b ^ seed) ^ len);
+                } else if (TIKTOKEN_LIKELY(len > 0)) {
+                    // 1-3 bytes: pack into single value
+                    std::uint64_t a = (static_cast<std::uint64_t>(p[0]) << 16) |
+                                     (static_cast<std::uint64_t>(p[len >> 1]) << 8) |
+                                     p[len - 1];
+                    return static_cast<std::size_t>(detail::wymix(a ^ SECRET1, seed) ^ len);
+                }
+                return static_cast<std::size_t>(seed);
             }
-            return h;
+
+            // > 16 bytes: process in chunks
+            if (TIKTOKEN_LIKELY(len <= 48)) {
+                std::uint64_t a = detail::read64_le(p) ^ SECRET1;
+                std::uint64_t b = detail::read64_le(p + 8) ^ seed;
+                std::uint64_t c = detail::read64_le(p + len - 16) ^ SECRET2;
+                std::uint64_t d = detail::read64_le(p + len - 8) ^ SECRET3;
+                return static_cast<std::size_t>(detail::wymix(a ^ c, b ^ d) ^ len);
+            }
+
+            // Large data: loop processing
+            std::uint64_t see1 = seed, see2 = seed;
+            std::size_t i = 0;
+            for (; i + 48 <= len; i += 48) {
+                seed = detail::wymix(detail::read64_le(p + i) ^ SECRET1, detail::read64_le(p + i + 8) ^ seed);
+                see1 = detail::wymix(detail::read64_le(p + i + 16) ^ SECRET2, detail::read64_le(p + i + 24) ^ see1);
+                see2 = detail::wymix(detail::read64_le(p + i + 32) ^ SECRET3, detail::read64_le(p + i + 40) ^ see2);
+            }
+            seed ^= see1 ^ see2;
+
+            // Handle remaining bytes
+            const U8* end = p + len;
+            p += i;
+            if (end - p >= 16) {
+                seed = detail::wymix(detail::read64_le(p) ^ SECRET1, detail::read64_le(p + 8) ^ seed);
+                p += 16;
+            }
+            if (end - p >= 8) {
+                seed = detail::wymix(detail::read64_le(p) ^ SECRET2, seed);
+                p += 8;
+            }
+            if (end - p >= 4) {
+                seed ^= detail::read32_le(p);
+            }
+
+            return static_cast<std::size_t>(detail::wymix(seed, len ^ SECRET0));
         }
     };
+
+    // Optimized equality with SIMD support
     struct VecU8Eq
     {
-        bool operator()(const U8Vec &a, const U8Vec &b) const noexcept { return a == b; }
+        bool operator()(const U8Vec &a, const U8Vec &b) const noexcept {
+            if (a.size() != b.size()) return false;
+            return fast_memcmp(a.data(), b.data(), a.size());
+        }
+
+        TIKTOKEN_FORCE_INLINE static bool fast_memcmp(const U8* a, const U8* b, std::size_t len) noexcept {
+            if (len == 0) return true;
+
+            #if defined(TIKTOKEN_AVX2)
+            // AVX2: compare 32 bytes at a time
+            while (len >= 32) {
+                __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a));
+                __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
+                __m256i cmp = _mm256_cmpeq_epi8(va, vb);
+                if (_mm256_movemask_epi8(cmp) != -1) return false;
+                a += 32; b += 32; len -= 32;
+            }
+            #endif
+
+            #if defined(TIKTOKEN_SSE2)
+            // SSE2: compare 16 bytes at a time
+            while (len >= 16) {
+                __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
+                __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+                __m128i cmp = _mm_cmpeq_epi8(va, vb);
+                if (_mm_movemask_epi8(cmp) != 0xFFFF) return false;
+                a += 16; b += 16; len -= 16;
+            }
+            #endif
+
+            #if defined(TIKTOKEN_NEON)
+            // NEON: compare 16 bytes at a time
+            while (len >= 16) {
+                uint8x16_t va = vld1q_u8(a);
+                uint8x16_t vb = vld1q_u8(b);
+                uint8x16_t cmp = vceqq_u8(va, vb);
+                if (vminvq_u8(cmp) != 0xFF) return false;
+                a += 16; b += 16; len -= 16;
+            }
+            #endif
+
+            // Compare 8 bytes at a time
+            while (len >= 8) {
+                std::uint64_t va, vb;
+                std::memcpy(&va, a, 8);
+                std::memcpy(&vb, b, 8);
+                if (va != vb) return false;
+                a += 8; b += 8; len -= 8;
+            }
+
+            // Remaining bytes
+            while (len > 0) {
+                if (*a++ != *b++) return false;
+                --len;
+            }
+            return true;
+        }
     };
 
     using EncoderMap = std::unordered_map<U8Vec, Rank, VecU8Hash, VecU8Eq>;
@@ -71,17 +280,137 @@ namespace tiktoken
 
     static constexpr std::size_t MAX_NUM_THREADS = 128;
 
+    // ============================================================================
+    // Bitwise Utilities for Fast Character Classification
+    // ============================================================================
+    namespace bitutil {
+        // Fast whitespace check using bitwise operations
+        TIKTOKEN_FORCE_INLINE bool is_whitespace(U8 c) noexcept {
+            // Whitespace: 0x09 (tab), 0x0A (LF), 0x0B (VT), 0x0C (FF), 0x0D (CR), 0x20 (space)
+            // Use lookup table packed in 64-bit integer
+            // Bit positions for ASCII < 64 chars
+            constexpr std::uint64_t ws_mask = (1ULL << 0x09) | (1ULL << 0x0A) |
+                                               (1ULL << 0x0B) | (1ULL << 0x0C) |
+                                               (1ULL << 0x0D) | (1ULL << 0x20);
+            return (c < 64) && ((ws_mask >> c) & 1);
+        }
+
+        // Check if byte is ASCII (high bit clear)
+        TIKTOKEN_FORCE_INLINE bool is_ascii(U8 c) noexcept {
+            return (c & 0x80) == 0;
+        }
+
+        // Check if byte is UTF-8 continuation byte
+        TIKTOKEN_FORCE_INLINE bool is_utf8_continuation(U8 c) noexcept {
+            return (c & 0xC0) == 0x80;
+        }
+
+        // Check if byte is UTF-8 lead byte
+        TIKTOKEN_FORCE_INLINE bool is_utf8_lead(U8 c) noexcept {
+            return (c & 0xC0) != 0x80;
+        }
+
+        // Get UTF-8 sequence length from lead byte (0 if invalid)
+        TIKTOKEN_FORCE_INLINE int utf8_seq_len(U8 lead) noexcept {
+            if ((lead & 0x80) == 0x00) return 1;      // 0xxxxxxx
+            if ((lead & 0xE0) == 0xC0) return 2;      // 110xxxxx
+            if ((lead & 0xF0) == 0xE0) return 3;      // 1110xxxx
+            if ((lead & 0xF8) == 0xF0) return 4;      // 11110xxx
+            return 0; // Invalid
+        }
+
+        // Count leading zeros (for power-of-2 calculations)
+        TIKTOKEN_FORCE_INLINE int clz32(std::uint32_t x) noexcept {
+            #if defined(__GNUC__) || defined(__clang__)
+                return x ? __builtin_clz(x) : 32;
+            #elif defined(_MSC_VER)
+                unsigned long idx;
+                return _BitScanReverse(&idx, x) ? (31 - idx) : 32;
+            #else
+                if (x == 0) return 32;
+                int n = 0;
+                if (x <= 0x0000FFFF) { n += 16; x <<= 16; }
+                if (x <= 0x00FFFFFF) { n += 8; x <<= 8; }
+                if (x <= 0x0FFFFFFF) { n += 4; x <<= 4; }
+                if (x <= 0x3FFFFFFF) { n += 2; x <<= 2; }
+                if (x <= 0x7FFFFFFF) { n += 1; }
+                return n;
+            #endif
+        }
+
+        // Next power of 2 (for buffer sizing)
+        TIKTOKEN_FORCE_INLINE std::size_t next_pow2(std::size_t x) noexcept {
+            if (x <= 1) return 1;
+            return std::size_t(1) << (64 - clz32(static_cast<std::uint32_t>(x - 1)));
+        }
+    }
+
+    // ============================================================================
+    // Thread-Local Memory Pool for Reduced Allocations
+    // ============================================================================
+    class ThreadLocalPool {
+    public:
+        static ThreadLocalPool& instance() {
+            static thread_local ThreadLocalPool pool;
+            return pool;
+        }
+
+        // Get scratch vector for temporary operations
+        U8Vec& scratch_vec(std::size_t min_capacity = 256) {
+            if (scratch_vec_.capacity() < min_capacity) {
+                scratch_vec_.reserve(bitutil::next_pow2(min_capacity));
+            }
+            scratch_vec_.clear();
+            return scratch_vec_;
+        }
+
+        // Get scratch vector for ranks
+        std::vector<Rank>& rank_vec(std::size_t min_capacity = 64) {
+            if (rank_vec_.capacity() < min_capacity) {
+                rank_vec_.reserve(bitutil::next_pow2(min_capacity));
+            }
+            rank_vec_.clear();
+            return rank_vec_;
+        }
+
+        // Get scratch string
+        std::string& scratch_string(std::size_t min_capacity = 128) {
+            if (scratch_str_.capacity() < min_capacity) {
+                scratch_str_.reserve(bitutil::next_pow2(min_capacity));
+            }
+            scratch_str_.clear();
+            return scratch_str_;
+        }
+
+    private:
+        ThreadLocalPool() {
+            scratch_vec_.reserve(1024);
+            rank_vec_.reserve(256);
+            scratch_str_.reserve(256);
+        }
+
+        U8Vec scratch_vec_;
+        std::vector<Rank> rank_vec_;
+        std::string scratch_str_;
+    };
+
     // --- utils ---
     inline U8Vec slice_to_vec(const U8 *p, std::size_t s, std::size_t e) { return U8Vec{p + s, p + e}; }
+
     // Thread-local scratch buffers to avoid allocations during unordered_map lookups
     inline const U8Vec &lookup_vec(const U8 *p, std::size_t s, std::size_t e)
     {
         static thread_local U8Vec tmp;
-        tmp.resize(e - s);
-        if (e > s)
-            std::memcpy(tmp.data(), p + s, e - s);
+        std::size_t len = e - s;
+        if (tmp.capacity() < len) {
+            tmp.reserve(bitutil::next_pow2(len));
+        }
+        tmp.resize(len);
+        if (len > 0)
+            std::memcpy(tmp.data(), p + s, len);
         return tmp;
     }
+
     inline const std::string &scratch_string(const char *p, std::size_t n)
     {
         static thread_local std::string tmp;
@@ -91,14 +420,26 @@ namespace tiktoken
 
     inline std::string regex_escape(const std::string &s)
     {
-        static const std::string met = R"(\.^$|()[]{}*+?-)"; // include '-' for safety inside []
+        // Fast path using lookup table for regex metacharacters
+        // Metacharacters: \ . ^ $ | ( ) [ ] { } * + ? -
+        static constexpr bool is_meta[256] = {
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 0-15
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 16-31
+            0,0,0,0,1,0,0,0,1,1,1,1,0,1,1,0, // 32-47: $ ( ) * + - .
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1, // 48-63: ?
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 64-79
+            0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,0, // 80-95: [ \ ] ^
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 96-111
+            0,0,0,0,0,0,0,0,0,0,0,1,1,1,0,0, // 112-127: { | }
+        };
+
         std::string out;
         out.reserve(s.size() * 2);
-        for (char c : s)
+        for (unsigned char c : s)
         {
-            if (met.find(c) != std::string::npos)
+            if (c < 128 && is_meta[c])
                 out.push_back('\\');
-            out.push_back(c);
+            out.push_back(static_cast<char>(c));
         }
         return out;
     }
@@ -108,16 +449,66 @@ namespace tiktoken
         return std::hash<std::thread::id>{}(std::this_thread::get_id()) % MAX_NUM_THREADS;
     }
 
-    // ========= PCRE2 tiny wrapper (with graceful JIT fallback) =========
+    // ============================================================================
+    // Work-Stealing Thread Pool for Better Parallelism
+    // ============================================================================
+    class WorkStealingPool {
+    public:
+        static WorkStealingPool& instance() {
+            static WorkStealingPool pool;
+            return pool;
+        }
+
+        template<typename Fn>
+        void parallel_for(std::size_t count, Fn&& fn, std::size_t min_batch = 1) {
+            if (count == 0) return;
+
+            std::size_t num_threads = std::min(workers_.size(), (count + min_batch - 1) / min_batch);
+            if (num_threads <= 1) {
+                for (std::size_t i = 0; i < count; ++i) fn(i);
+                return;
+            }
+
+            std::atomic<std::size_t> next_idx{0};
+            std::vector<std::future<void>> futures;
+            futures.reserve(num_threads);
+
+            for (std::size_t t = 0; t < num_threads; ++t) {
+                futures.push_back(std::async(std::launch::async, [&, count]() {
+                    while (true) {
+                        std::size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= count) break;
+                        fn(idx);
+                    }
+                }));
+            }
+
+            for (auto& f : futures) f.get();
+        }
+
+        std::size_t num_threads() const { return workers_.size(); }
+
+    private:
+        WorkStealingPool() {
+            std::size_t n = std::max(1u, std::thread::hardware_concurrency());
+            workers_.resize(n);
+        }
+
+        std::vector<int> workers_; // Placeholder for thread count
+    };
+
+    // ============================================================================
+    // PCRE2 wrapper with match data pooling
+    // ============================================================================
     class Pcre2Regex
     {
     public:
-        Pcre2Regex() : re_(nullptr), has_jit_(false) {}
-        explicit Pcre2Regex(const std::string &pattern, uint32_t options = 0) : re_(nullptr), has_jit_(false)
+        Pcre2Regex() : re_(nullptr), has_jit_(false), md_pool_(nullptr) {}
+        explicit Pcre2Regex(const std::string &pattern, uint32_t options = 0) : re_(nullptr), has_jit_(false), md_pool_(nullptr)
         {
             compile(pattern, options);
         }
-        Pcre2Regex(const Pcre2Regex &o) : re_(nullptr), has_jit_(o.has_jit_)
+        Pcre2Regex(const Pcre2Regex &o) : re_(nullptr), has_jit_(o.has_jit_), md_pool_(nullptr)
         {
             if (o.re_)
                 re_ = pcre2_code_copy(o.re_);
@@ -131,7 +522,11 @@ namespace tiktoken
             has_jit_ = o.has_jit_;
             return *this;
         }
-        Pcre2Regex(Pcre2Regex &&o) noexcept : re_(o.re_), has_jit_(o.has_jit_) { o.re_ = nullptr; o.has_jit_ = false; }
+        Pcre2Regex(Pcre2Regex &&o) noexcept : re_(o.re_), has_jit_(o.has_jit_), md_pool_(o.md_pool_) {
+            o.re_ = nullptr;
+            o.has_jit_ = false;
+            o.md_pool_ = nullptr;
+        }
         Pcre2Regex &operator=(Pcre2Regex &&o) noexcept
         {
             if (this != &o)
@@ -141,6 +536,8 @@ namespace tiktoken
                 o.re_ = nullptr;
                 has_jit_ = o.has_jit_;
                 o.has_jit_ = false;
+                md_pool_ = o.md_pool_;
+                o.md_pool_ = nullptr;
             }
             return *this;
         }
@@ -164,7 +561,6 @@ namespace tiktoken
             bool want_jit = true;
             if (const char *no_jit = std::getenv("TIKTOKEN_NO_JIT"))
             {
-                // Any non-empty value disables JIT; commonly "1"
                 if (no_jit[0] != '\0')
                     want_jit = false;
             }
@@ -175,66 +571,79 @@ namespace tiktoken
             has_jit_ = false;
             if (want_jit && jit_available)
             {
-                // Try to JIT; on any failure we silently fall back
                 int rc = pcre2_jit_compile(re_, PCRE2_JIT_COMPLETE);
                 has_jit_ = (rc == 0);
             }
         }
 
-        // Iterate matches over [begin, end)
+        // Get thread-local match data (pooled)
+        pcre2_match_data* get_match_data() const {
+            static thread_local pcre2_match_data* tl_md = nullptr;
+            static thread_local pcre2_code* tl_re = nullptr;
+
+            if (tl_re != re_ || tl_md == nullptr) {
+                if (tl_md) pcre2_match_data_free(tl_md);
+                tl_md = pcre2_match_data_create_from_pattern(re_, nullptr);
+                tl_re = re_;
+            }
+            return tl_md;
+        }
+
+        // Iterate matches over [begin, end) - optimized version
         template <class Callback>
         void for_each_match(const char *begin, const char *end, Callback &&cb) const
         {
-            if (!re_)
-                return;
-            pcre2_match_data *md = pcre2_match_data_create_from_pattern(re_, nullptr);
+            if (TIKTOKEN_UNLIKELY(!re_)) return;
+
+            pcre2_match_data *md = get_match_data();
             const char *cur = begin;
+            const std::size_t total_len = static_cast<std::size_t>(end - begin);
+
+            // Prefetch first cache line
+            TIKTOKEN_PREFETCH(begin);
+
             while (cur < end)
             {
+                // Prefetch ahead
+                if (cur + 64 < end) {
+                    TIKTOKEN_PREFETCH(cur + 64);
+                }
+
                 int rc;
-                if (has_jit_)
-                    rc = pcre2_jit_match(re_, reinterpret_cast<PCRE2_SPTR>(cur), end - cur, 0, 0, md, nullptr);
+                std::size_t remaining = static_cast<std::size_t>(end - cur);
+
+                if (TIKTOKEN_LIKELY(has_jit_))
+                    rc = pcre2_jit_match(re_, reinterpret_cast<PCRE2_SPTR>(cur), remaining, 0, 0, md, nullptr);
                 else
-                    rc = pcre2_match(re_, reinterpret_cast<PCRE2_SPTR>(cur), end - cur, 0, 0, md, nullptr);
-                if (rc == PCRE2_ERROR_NOMATCH)
+                    rc = pcre2_match(re_, reinterpret_cast<PCRE2_SPTR>(cur), remaining, 0, 0, md, nullptr);
+
+                if (TIKTOKEN_UNLIKELY(rc == PCRE2_ERROR_NOMATCH))
                     break;
-                if (rc < 0)
+
+                if (TIKTOKEN_UNLIKELY(rc < 0))
                 {
                     PCRE2_UCHAR buffer[256];
                     pcre2_get_error_message(rc, buffer, sizeof(buffer));
-                    pcre2_match_data_free(md);
                     throw EncodeError("Regex error while tokenizing: " + std::string(reinterpret_cast<char *>(buffer)));
                 }
+
                 PCRE2_SIZE *ovec = pcre2_get_ovector_pointer(md);
                 std::size_t s = static_cast<std::size_t>((cur - begin) + ovec[0]);
                 std::size_t e = static_cast<std::size_t>((cur - begin) + ovec[1]);
-                // callback sees absolute indices relative to original 'begin'
-                if (!cb(s, e))
-                {
+
+                if (TIKTOKEN_UNLIKELY(!cb(s, e)))
                     break;
-                }
-                // Advance to end of this match to find next (like find_iter)
-                if (e == s)
+
+                // Advance position
+                if (TIKTOKEN_UNLIKELY(e == s))
                 {
-                    // Zero-length match: advance by one UTF-8 codepoint if possible, else by 1 byte
+                    // Zero-length match: advance by one UTF-8 codepoint
                     const unsigned char *ucur = reinterpret_cast<const unsigned char *>(cur);
-                    const unsigned char *uend = reinterpret_cast<const unsigned char *>(end);
-                    if (ucur < uend)
-                    {
-                        try
-                        {
-                            auto tmp = ucur;
-                            utf8::next(tmp, uend);
-                            cur = reinterpret_cast<const char *>(tmp);
-                        }
-                        catch (...)
-                        {
-                            cur = reinterpret_cast<const char *>(ucur + 1);
-                        }
-                    }
-                    else
-                    {
-                        break;
+                    int seq_len = bitutil::utf8_seq_len(*ucur);
+                    if (seq_len > 0 && ucur + seq_len <= reinterpret_cast<const unsigned char*>(end)) {
+                        cur += seq_len;
+                    } else {
+                        ++cur;
                     }
                 }
                 else
@@ -242,39 +651,36 @@ namespace tiktoken
                     cur = begin + e;
                 }
             }
-            pcre2_match_data_free(md);
         }
 
         // Find first match from absolute offset 'from'
         std::optional<std::pair<std::size_t, std::size_t>>
         find_from(const char *base, std::size_t total_len, std::size_t from) const
         {
-            if (!re_ || from >= total_len)
+            if (TIKTOKEN_UNLIKELY(!re_ || from >= total_len))
                 return std::nullopt;
-            pcre2_match_data *md = pcre2_match_data_create_from_pattern(re_, nullptr);
+
+            pcre2_match_data *md = get_match_data();
             const char *start = base + from;
             int rc;
-            if (has_jit_)
+
+            if (TIKTOKEN_LIKELY(has_jit_))
                 rc = pcre2_jit_match(re_, reinterpret_cast<PCRE2_SPTR>(start), total_len - from, 0, 0, md, nullptr);
             else
                 rc = pcre2_match(re_, reinterpret_cast<PCRE2_SPTR>(start), total_len - from, 0, 0, md, nullptr);
+
             if (rc == PCRE2_ERROR_NOMATCH)
-            {
-                pcre2_match_data_free(md);
                 return std::nullopt;
-            }
-            if (rc < 0)
+
+            if (TIKTOKEN_UNLIKELY(rc < 0))
             {
                 PCRE2_UCHAR buffer[256];
                 pcre2_get_error_message(rc, buffer, sizeof(buffer));
-                pcre2_match_data_free(md);
                 throw EncodeError("Regex error while tokenizing: " + std::string(reinterpret_cast<char *>(buffer)));
             }
+
             PCRE2_SIZE *ovec = pcre2_get_ovector_pointer(md);
-            std::size_t s = static_cast<std::size_t>(from + ovec[0]);
-            std::size_t e = static_cast<std::size_t>(from + ovec[1]);
-            pcre2_match_data_free(md);
-            return std::make_pair(s, e);
+            return std::make_pair(from + ovec[0], from + ovec[1]);
         }
 
         pcre2_code *raw() const { return re_; }
@@ -282,6 +688,8 @@ namespace tiktoken
     private:
         pcre2_code *re_;
         bool has_jit_;
+        mutable pcre2_match_data *md_pool_;
+
         void free_()
         {
             if (re_)
@@ -293,20 +701,158 @@ namespace tiktoken
         }
     };
 
-    // ======== Core BPE merge (same shape as the Rust code) ========
+    // ============================================================================
+    // Optimized BPE Merge using Linked-List Approach (O(n log n) instead of O(n²))
+    // ============================================================================
+
+    // Node for linked-list BPE merge
+    struct BPENode {
+        std::size_t pos;     // Position in original byte array
+        Rank rank;           // Rank of bigram starting at this position
+        std::int32_t prev;   // Index of previous node (-1 if none)
+        std::int32_t next;   // Index of next node (-1 if none)
+    };
+
+    // Min-heap comparator for BPE nodes
+    struct BPEHeapCmp {
+        const std::vector<BPENode>* nodes;
+        bool operator()(std::int32_t a, std::int32_t b) const {
+            // Min-heap: smaller rank first, then smaller position (for stability)
+            const auto& na = (*nodes)[a];
+            const auto& nb = (*nodes)[b];
+            if (na.rank != nb.rank) return na.rank > nb.rank;
+            return na.pos > nb.pos;
+        }
+    };
+
+    inline std::vector<std::pair<std::size_t, Rank>>
+    _byte_pair_merge_optimized(const EncoderMap &ranks, const U8 *piece, std::size_t len)
+    {
+        if (len == 0) return {};
+        if (len == 1) return {{0, std::numeric_limits<Rank>::max()}, {1, std::numeric_limits<Rank>::max()}};
+
+        // Initialize nodes as linked list
+        std::vector<BPENode> nodes;
+        nodes.reserve(len + 1);
+
+        // Lookup helper with prefetching
+        auto get_bigram_rank = [&](std::size_t start, std::size_t end) -> Rank {
+            if (end > len) return std::numeric_limits<Rank>::max();
+            auto it = ranks.find(lookup_vec(piece, start, end));
+            return (it == ranks.end()) ? std::numeric_limits<Rank>::max() : it->second;
+        };
+
+        // Build initial linked list and find bigram ranks
+        for (std::size_t i = 0; i < len; ++i) {
+            Rank r = (i + 1 < len) ? get_bigram_rank(i, i + 2) : std::numeric_limits<Rank>::max();
+            nodes.push_back({i, r, static_cast<std::int32_t>(i) - 1, static_cast<std::int32_t>(i) + 1});
+        }
+        // Sentinel node at end
+        nodes.push_back({len, std::numeric_limits<Rank>::max(), static_cast<std::int32_t>(len) - 1, -1});
+
+        // Build min-heap of valid merge candidates
+        BPEHeapCmp cmp{&nodes};
+        std::priority_queue<std::int32_t, std::vector<std::int32_t>, BPEHeapCmp> heap(cmp);
+
+        for (std::size_t i = 0; i + 1 < nodes.size(); ++i) {
+            if (nodes[i].rank != std::numeric_limits<Rank>::max()) {
+                heap.push(static_cast<std::int32_t>(i));
+            }
+        }
+
+        // Merge loop using heap
+        while (!heap.empty()) {
+            std::int32_t idx = heap.top();
+            heap.pop();
+
+            BPENode& node = nodes[idx];
+
+            // Skip if node was already merged (check via next pointer validity)
+            if (node.next < 0 || static_cast<std::size_t>(node.next) >= nodes.size()) continue;
+
+            BPENode& next_node = nodes[node.next];
+
+            // Verify the rank is still valid (might have changed)
+            Rank current_rank = get_bigram_rank(node.pos, next_node.next >= 0 ? nodes[next_node.next].pos : len);
+            if (current_rank != node.rank) {
+                // Rank changed, re-add with updated rank if still valid
+                if (current_rank != std::numeric_limits<Rank>::max()) {
+                    node.rank = current_rank;
+                    heap.push(idx);
+                }
+                continue;
+            }
+
+            // Perform merge: remove next_node from list
+            node.next = next_node.next;
+            if (next_node.next >= 0) {
+                nodes[next_node.next].prev = idx;
+            }
+
+            // Mark removed node
+            next_node.prev = -2; // Special marker for removed
+            next_node.next = -2;
+
+            // Update rank for merged node
+            std::size_t new_end = (node.next >= 0) ? nodes[node.next].pos : len;
+            if (node.next >= 0 && nodes[node.next].next >= 0) {
+                new_end = nodes[nodes[node.next].next].pos;
+            }
+
+            // Calculate new bigram rank after merge
+            if (node.next >= 0) {
+                std::size_t bigram_end = nodes[node.next].next >= 0 ?
+                    nodes[nodes[node.next].next].pos : len;
+                node.rank = get_bigram_rank(node.pos, bigram_end);
+                if (node.rank != std::numeric_limits<Rank>::max()) {
+                    heap.push(idx);
+                }
+            } else {
+                node.rank = std::numeric_limits<Rank>::max();
+            }
+
+            // Update previous node's rank
+            if (node.prev >= 0) {
+                BPENode& prev_node = nodes[node.prev];
+                prev_node.rank = get_bigram_rank(prev_node.pos, new_end);
+                if (prev_node.rank != std::numeric_limits<Rank>::max()) {
+                    heap.push(node.prev);
+                }
+            }
+        }
+
+        // Collect remaining nodes
+        std::vector<std::pair<std::size_t, Rank>> result;
+        result.reserve(len); // Upper bound
+
+        std::int32_t current = 0;
+        while (current >= 0 && static_cast<std::size_t>(current) < nodes.size()) {
+            if (nodes[current].prev != -2) { // Not removed
+                result.emplace_back(nodes[current].pos, nodes[current].rank);
+            }
+            current = nodes[current].next;
+        }
+
+        return result;
+    }
+
+    // Fallback to original algorithm for very short sequences
     inline std::vector<std::pair<std::size_t, Rank>>
     _byte_pair_merge(const EncoderMap &ranks, const U8 *piece, std::size_t len)
     {
-        if (len == 0)
-        {
-            return {};
+        // Use optimized version for longer sequences
+        if (len >= 4) {
+            return _byte_pair_merge_optimized(ranks, piece, len);
         }
+
+        // Original algorithm for short sequences (overhead of heap not worth it)
+        if (len == 0) return {};
+
         std::vector<std::pair<std::size_t, Rank>> parts;
         parts.reserve(len + 1);
-        auto get_pair_rank = [&](std::size_t i) -> Rank
-        {
-            if ((i + 3) < parts.size())
-            {
+
+        auto get_pair_rank = [&](std::size_t i) -> Rank {
+            if ((i + 3) < parts.size()) {
                 auto s = parts[i].first, e = parts[i + 3].first;
                 auto it = ranks.find(lookup_vec(piece, s, e));
                 return (it == ranks.end()) ? std::numeric_limits<Rank>::max() : it->second;
@@ -315,10 +861,8 @@ namespace tiktoken
         };
 
         std::pair<Rank, std::size_t> min_rank{std::numeric_limits<Rank>::max(), std::numeric_limits<std::size_t>::max()};
-        if (len >= 2)
-        {
-            for (std::size_t i = 0; i + 1 < len; ++i)
-            {
+        if (len >= 2) {
+            for (std::size_t i = 0; i + 1 < len; ++i) {
                 auto it = ranks.find(lookup_vec(piece, i, i + 2));
                 Rank r = (it == ranks.end()) ? std::numeric_limits<Rank>::max() : it->second;
                 if (r < min_rank.first)
@@ -329,16 +873,14 @@ namespace tiktoken
         parts.emplace_back(len - 1, std::numeric_limits<Rank>::max());
         parts.emplace_back(len, std::numeric_limits<Rank>::max());
 
-        while (min_rank.first != std::numeric_limits<Rank>::max())
-        {
+        while (min_rank.first != std::numeric_limits<Rank>::max()) {
             std::size_t i = min_rank.second;
             if (i > 0)
                 parts[i - 1].second = get_pair_rank(i - 1);
             parts[i].second = get_pair_rank(i);
             parts.erase(parts.begin() + static_cast<std::ptrdiff_t>(i + 1));
             min_rank = {std::numeric_limits<Rank>::max(), std::numeric_limits<std::size_t>::max()};
-            for (std::size_t j = 0; j + 1 < parts.size(); ++j)
-            {
+            for (std::size_t j = 0; j + 1 < parts.size(); ++j) {
                 Rank r = parts[j].second;
                 if (r < min_rank.first)
                     min_rank = {r, j};
@@ -349,28 +891,41 @@ namespace tiktoken
 
     inline std::vector<Rank> byte_pair_encode(const U8 *piece, std::size_t len, const EncoderMap &ranks)
     {
-        if (len == 1)
-        {
+        if (TIKTOKEN_UNLIKELY(len == 0)) return {};
+
+        if (TIKTOKEN_LIKELY(len == 1)) {
             auto it = ranks.find(lookup_vec(piece, 0, 1));
-            if (it == ranks.end())
+            if (TIKTOKEN_UNLIKELY(it == ranks.end()))
                 throw EncodeError("Missing single-byte token in encoder");
             return {it->second};
         }
+
+        // Fast path: check if entire piece is in vocabulary
+        if (len <= 16) { // Typical token length
+            auto it = ranks.find(lookup_vec(piece, 0, len));
+            if (it != ranks.end()) {
+                return {it->second};
+            }
+        }
+
         auto parts = _byte_pair_merge(ranks, piece, len);
+
         std::vector<Rank> out;
         out.reserve(parts.size());
-        for (std::size_t i = 0; i + 1 < parts.size(); ++i)
-        {
+
+        for (std::size_t i = 0; i + 1 < parts.size(); ++i) {
             auto s = parts[i].first, e = parts[i + 1].first;
             auto it = ranks.find(lookup_vec(piece, s, e));
-            if (it == ranks.end())
+            if (TIKTOKEN_UNLIKELY(it == ranks.end()))
                 throw EncodeError("Missing merged token in encoder");
             out.push_back(it->second);
         }
         return out;
     }
 
-    // ========= CoreBPE =========
+    // ============================================================================
+    // CoreBPE with all optimizations
+    // ============================================================================
     class CoreBPE
     {
     public:
@@ -391,44 +946,117 @@ namespace tiktoken
         {
             EncoderMap enc;
             enc.reserve(encoder.size());
-            for (auto &kv : encoder)
+            for (const auto &kv : encoder)
                 enc.emplace(kv.first, kv.second);
             SpecialEncMap se;
             se.reserve(special_tokens_encoder.size());
-            for (auto &kv : special_tokens_encoder)
+            for (const auto &kv : special_tokens_encoder)
                 se.emplace(kv.first, kv.second);
             return CoreBPE(std::move(enc), std::move(se), pattern);
         }
 
+        // Optimized encode_ordinary with batched output
         std::vector<Rank> encode_ordinary(const std::string &text) const
         {
+            if (TIKTOKEN_UNLIKELY(text.empty())) return {};
+
             const Pcre2Regex &re = get_tl_regex_();
             std::vector<Rank> out;
+            out.reserve(text.size() / 4); // Estimate ~4 chars per token
+
             const char *base = text.c_str();
             const char *end = base + text.size();
-            re.for_each_match(base, end, [&](std::size_t s, std::size_t e)
-                              {
-      const U8* bytes = reinterpret_cast<const U8*>(base + s);
-      std::size_t len = e - s;
-            auto it = encoder_.find(lookup_vec(bytes, 0, len));
-      if (it != encoder_.end()) { out.push_back(it->second); }
-      else {
-        auto toks = byte_pair_encode(bytes, len, encoder_);
-        out.insert(out.end(), toks.begin(), toks.end());
-      }
-      return true; });
+
+            // Prefetch encoder buckets
+            TIKTOKEN_PREFETCH(&encoder_);
+
+            re.for_each_match(base, end, [&](std::size_t s, std::size_t e) {
+                const U8* bytes = reinterpret_cast<const U8*>(base + s);
+                std::size_t len = e - s;
+
+                // Fast path for single bytes
+                if (TIKTOKEN_LIKELY(len == 1)) {
+                    auto it = encoder_.find(lookup_vec(bytes, 0, 1));
+                    if (TIKTOKEN_LIKELY(it != encoder_.end())) {
+                        out.push_back(it->second);
+                        return true;
+                    }
+                }
+
+                // Try direct lookup first
+                auto it = encoder_.find(lookup_vec(bytes, 0, len));
+                if (TIKTOKEN_LIKELY(it != encoder_.end())) {
+                    out.push_back(it->second);
+                } else {
+                    auto toks = byte_pair_encode(bytes, len, encoder_);
+                    out.insert(out.end(), toks.begin(), toks.end());
+                }
+                return true;
+            });
+
             return out;
+        }
+
+        // Parallel encode for large texts
+        std::vector<Rank> encode_ordinary_parallel(const std::string &text, std::size_t chunk_size = 4096) const
+        {
+            if (text.size() < chunk_size * 2) {
+                return encode_ordinary(text);
+            }
+
+            // Find safe split points (UTF-8 boundaries, prefer whitespace)
+            std::vector<std::size_t> split_points;
+            split_points.push_back(0);
+
+            for (std::size_t i = chunk_size; i < text.size(); i += chunk_size) {
+                // Find nearest whitespace or UTF-8 boundary
+                std::size_t best = i;
+                for (std::size_t j = i; j > i - std::min(i, std::size_t(64)); --j) {
+                    if (bitutil::is_whitespace(static_cast<U8>(text[j])) ||
+                        bitutil::is_utf8_lead(static_cast<U8>(text[j]))) {
+                        best = j;
+                        break;
+                    }
+                }
+                split_points.push_back(best);
+            }
+            split_points.push_back(text.size());
+
+            // Encode chunks in parallel
+            std::size_t num_chunks = split_points.size() - 1;
+            std::vector<std::vector<Rank>> chunk_results(num_chunks);
+
+            WorkStealingPool::instance().parallel_for(num_chunks, [&](std::size_t i) {
+                std::string chunk = text.substr(split_points[i], split_points[i + 1] - split_points[i]);
+                chunk_results[i] = encode_ordinary(chunk);
+            });
+
+            // Merge results
+            std::size_t total_tokens = 0;
+            for (const auto& cr : chunk_results) total_tokens += cr.size();
+
+            std::vector<Rank> result;
+            result.reserve(total_tokens);
+            for (auto& cr : chunk_results) {
+                result.insert(result.end(), cr.begin(), cr.end());
+            }
+
+            return result;
         }
 
         std::pair<std::vector<Rank>, std::size_t>
         encode(const std::string &text, const std::set<std::string> &allowed_special) const
         {
+            if (TIKTOKEN_UNLIKELY(text.empty())) return {{}, 0};
+
             const Pcre2Regex &re = get_tl_regex_();
             const Pcre2Regex &sre = get_tl_special_regex_();
             std::vector<Rank> out;
+            out.reserve(text.size() / 4);
+
             std::size_t start = 0, last_piece_len = 0;
             const char *base = text.c_str();
-            std::size_t N = text.size();
+            const std::size_t N = text.size();
 
             auto next_allowed_special = [&](std::size_t from)
                 -> std::optional<std::pair<std::size_t, std::size_t>>
@@ -437,8 +1065,7 @@ namespace tiktoken
                 while (true)
                 {
                     auto m = sre.find_from(base, N, pos);
-                    if (!m)
-                        return std::nullopt;
+                    if (!m) return std::nullopt;
                     auto [s, e] = *m;
                     if (allowed_special.count(scratch_string(base + s, e - s)))
                         return m;
@@ -455,28 +1082,31 @@ namespace tiktoken
                 {
                     const char *chunk_b = base + start;
                     const char *chunk_e = base + end_span;
-                    re.for_each_match(chunk_b, chunk_e, [&](std::size_t s_rel, std::size_t e_rel)
-                                      {
-          std::size_t s = start + s_rel, e = start + e_rel;
-          const U8* bytes = reinterpret_cast<const U8*>(base + s);
-          std::size_t len = e - s;
-          auto it = encoder_.find(lookup_vec(bytes, 0, len));
-          if (it != encoder_.end()) { last_piece_len = 1; out.push_back(it->second); }
-          else {
-            auto toks = byte_pair_encode(bytes, len, encoder_);
-            last_piece_len = toks.size();
-            out.insert(out.end(), toks.begin(), toks.end());
-          }
-          return true; });
+
+                    re.for_each_match(chunk_b, chunk_e, [&](std::size_t s_rel, std::size_t e_rel) {
+                        std::size_t s = start + s_rel, e = start + e_rel;
+                        const U8* bytes = reinterpret_cast<const U8*>(base + s);
+                        std::size_t len = e - s;
+
+                        auto it = encoder_.find(lookup_vec(bytes, 0, len));
+                        if (TIKTOKEN_LIKELY(it != encoder_.end())) {
+                            last_piece_len = 1;
+                            out.push_back(it->second);
+                        } else {
+                            auto toks = byte_pair_encode(bytes, len, encoder_);
+                            last_piece_len = toks.size();
+                            out.insert(out.end(), toks.begin(), toks.end());
+                        }
+                        return true;
+                    });
                 }
 
                 if (next_sp)
                 {
                     auto [s, e] = *next_sp;
-                    // Reuse thread-local scratch string to avoid frequent allocations
                     const auto &sv = scratch_string(base + s, e - s);
                     auto it = special_enc_.find(sv);
-                    if (it == special_enc_.end())
+                    if (TIKTOKEN_UNLIKELY(it == special_enc_.end()))
                         throw EncodeError("Unknown special token during encode");
                     out.push_back(it->second);
                     start = e;
@@ -491,30 +1121,48 @@ namespace tiktoken
         std::vector<Rank> encode_with_special_tokens(const std::string &text) const
         {
             std::set<std::string> allowed;
-            for (auto &kv : special_enc_)
+            for (const auto &kv : special_enc_)
                 allowed.insert(kv.first);
             return encode(text, allowed).first;
         }
 
+        // Optimized decode with pre-calculated total size
         std::vector<U8> decode_bytes(const std::vector<Rank> &tokens) const
         {
-            std::vector<U8> out;
-            out.reserve(tokens.size() * 2);
+            if (TIKTOKEN_UNLIKELY(tokens.empty())) return {};
+
+            // First pass: calculate total size
+            std::size_t total_size = 0;
             for (auto t : tokens)
             {
                 auto it = dec_.find(t);
-                if (it != dec_.end())
-                {
+                if (TIKTOKEN_LIKELY(it != dec_.end())) {
+                    total_size += it->second.size();
+                    continue;
+                }
+                auto is = special_dec_.find(t);
+                if (is != special_dec_.end()) {
+                    total_size += is->second.size();
+                    continue;
+                }
+                throw DecodeKeyError(t);
+            }
+
+            // Second pass: copy data
+            std::vector<U8> out;
+            out.reserve(total_size);
+
+            for (auto t : tokens)
+            {
+                auto it = dec_.find(t);
+                if (TIKTOKEN_LIKELY(it != dec_.end())) {
                     out.insert(out.end(), it->second.begin(), it->second.end());
                     continue;
                 }
                 auto is = special_dec_.find(t);
-                if (is != special_dec_.end())
-                {
+                if (is != special_dec_.end()) {
                     out.insert(out.end(), is->second.begin(), is->second.end());
-                    continue;
                 }
-                throw DecodeKeyError(t);
             }
             return out;
         }
@@ -522,13 +1170,13 @@ namespace tiktoken
         std::set<std::string> special_tokens() const
         {
             std::set<std::string> s;
-            for (auto &kv : special_enc_)
+            for (const auto &kv : special_enc_)
                 s.insert(kv.first);
             return s;
         }
+
         const std::vector<U8Vec> &token_byte_values_sorted() const { return sorted_token_bytes_; }
 
-        // Optional: unstable variant (kept compact; mirrors Rust behavior closely)
         std::pair<std::vector<Rank>, std::vector<std::vector<Rank>>>
         encode_with_unstable(const std::string &text, const std::set<std::string> &allowed_special) const
         {
@@ -548,8 +1196,7 @@ namespace tiktoken
 
             // 1) single tokens starting with unstable_bytes
             auto lb = std::lower_bound(sorted_token_bytes_.begin(), sorted_token_bytes_.end(), unstable_bytes,
-                                       [](const U8Vec &a, const U8Vec &b)
-                                       { return a < b; });
+                                       [](const U8Vec &a, const U8Vec &b) { return a < b; });
             for (auto it = lb; it != sorted_token_bytes_.end(); ++it)
             {
                 const auto &bytes = *it;
@@ -568,8 +1215,7 @@ namespace tiktoken
                 U8Vec prefix(unstable_bytes.begin(), unstable_bytes.begin() + static_cast<std::ptrdiff_t>(i));
                 U8Vec suffix(unstable_bytes.begin() + static_cast<std::ptrdiff_t>(i), unstable_bytes.end());
                 auto lb2 = std::lower_bound(sorted_token_bytes_.begin(), sorted_token_bytes_.end(), suffix,
-                                            [](const U8Vec &a, const U8Vec &b)
-                                            { return a < b; });
+                                            [](const U8Vec &a, const U8Vec &b) { return a < b; });
                 for (auto it = lb2; it != sorted_token_bytes_.end(); ++it)
                 {
                     const auto &bytes = *it;
@@ -605,43 +1251,30 @@ namespace tiktoken
                 }
             }
 
-            // 3) trailing incomplete UTF-8 quick-fix (align with Rust behavior)
+            // 3) trailing incomplete UTF-8 quick-fix
             if (unstable_bytes.size() > 1)
             {
                 const U8 *data = unstable_bytes.data();
                 std::size_t n = unstable_bytes.size();
-                // Determine trailing continuation bytes
                 std::size_t cont = 0;
                 std::size_t pos = n;
-                while (pos > 0 && (data[pos - 1] & 0xC0) == 0x80)
+                while (pos > 0 && bitutil::is_utf8_continuation(data[pos - 1]))
                 {
                     --pos;
                     ++cont;
                 }
-                // Find start of last codepoint candidate
                 std::size_t start_cp = pos ? pos - 1 : 0;
                 if (pos > 0)
                 {
-                    unsigned char lead = data[start_cp];
-                    std::size_t need = 0;
-                    if ((lead & 0x80) == 0x00)
-                        need = 0; // 1-byte ASCII
-                    else if ((lead & 0xE0) == 0xC0)
-                        need = 1; // 2-byte
-                    else if ((lead & 0xF0) == 0xE0)
-                        need = 2; // 3-byte
-                    else if ((lead & 0xF8) == 0xF0)
-                        need = 3; // 4-byte
-                    else
-                        need = cont + 1; // invalid start ensures mismatch
-                    if (need == cont)
+                    int need = bitutil::utf8_seq_len(data[start_cp]) - 1;
+                    if (need >= 0 && static_cast<std::size_t>(need) == cont)
                     {
-                        // Last codepoint is valid and ends at n
                         try
                         {
                             auto cp_start_it = unstable_bytes.begin() + static_cast<std::ptrdiff_t>(start_cp);
                             uint32_t cp = utf8::peek_next(cp_start_it, unstable_bytes.end());
-                            bool is_space = (cp == ' ' || cp == '\n' || cp == '\t' || cp == '\r' || cp == 0x0C || cp == 0x0B);
+                            bool is_space = bitutil::is_whitespace(static_cast<U8>(cp)) ||
+                                           cp == '\n' || cp == '\r';
                             if (is_space && start_cp > 0)
                             {
                                 auto ra = byte_pair_encode(data, start_cp, encoder_);
@@ -650,10 +1283,7 @@ namespace tiktoken
                                 completions.push_back(std::move(ra));
                             }
                         }
-                        catch (...)
-                        {
-                            // Ignore decoding errors; no quick-fix
-                        }
+                        catch (...) {}
                     }
                 }
             }
@@ -663,7 +1293,6 @@ namespace tiktoken
             return {tokens, completions};
         }
 
-        // Single-piece helpers
         std::vector<Rank> encode_single_piece(const U8 *bytes, std::size_t len) const
         {
             auto it = encoder_.find(lookup_vec(bytes, 0, len));
@@ -671,6 +1300,7 @@ namespace tiktoken
                 return byte_pair_encode(bytes, len, encoder_);
             return std::vector<Rank>{it->second};
         }
+
         Rank encode_single_token(const U8 *bytes, std::size_t len) const
         {
             auto it = encoder_.find(lookup_vec(bytes, 0, len));
@@ -708,32 +1338,28 @@ namespace tiktoken
 
         void build_regex_(const std::string &pattern)
         {
-            // PCRE2_UTF enables UTF handling in patterns like \b, \w, etc., mirroring fancy_regex usage.
             regex_ = Pcre2Regex(pattern, PCRE2_UTF | PCRE2_UCP);
         }
         void build_special_regex_()
         {
             std::string joined;
             bool first = true;
-            for (auto &kv : special_enc_)
+            for (const auto &kv : special_enc_)
             {
-                if (!first)
-                    joined += "|";
+                if (!first) joined += "|";
                 first = false;
                 joined += regex_escape(kv.first);
             }
-            if (joined.empty())
-                joined = "(?!)";
+            if (joined.empty()) joined = "(?!)";
             special_regex_ = Pcre2Regex(joined, PCRE2_UTF | PCRE2_UCP);
         }
         void build_decoders_()
         {
+            dec_.reserve(encoder_.size());
             for (const auto &kv : encoder_)
                 dec_.emplace(kv.second, kv.first);
             if (dec_.size() != encoder_.size())
-            {
                 throw std::runtime_error("Encoder and decoder must be of equal length (duplicate indices?)");
-            }
             for (const auto &kv : special_enc_)
                 special_dec_.emplace(kv.second, U8Vec(kv.first.begin(), kv.first.end()));
         }
@@ -742,26 +1368,23 @@ namespace tiktoken
             sorted_token_bytes_.reserve(encoder_.size());
             for (const auto &kv : encoder_)
                 sorted_token_bytes_.push_back(kv.first);
+
+            // Standard sort - parallel sort requires TBB which may not be available
             std::sort(sorted_token_bytes_.begin(), sorted_token_bytes_.end());
         }
 
         void increase_last_piece_len_(std::vector<Rank> &tokens, std::size_t &last_len) const
         {
-            auto all_space = [&](Rank t) -> bool
-            {
+            auto all_space = [&](Rank t) -> bool {
                 auto it = dec_.find(t);
-                if (it == dec_.end())
-                    return false;
+                if (it == dec_.end()) return false;
                 const auto &b = it->second;
-                for (auto rit = b.rbegin(); rit != b.rend(); ++rit)
-                {
-                    if (!(*rit == ' ' || *rit == '\n' || *rit == '\t'))
-                        return false;
+                for (auto rit = b.rbegin(); rit != b.rend(); ++rit) {
+                    if (!bitutil::is_whitespace(*rit)) return false;
                 }
                 return true;
             };
-            if (last_len > 0 && all_space(tokens[tokens.size() - last_len]))
-            {
+            if (last_len > 0 && all_space(tokens[tokens.size() - last_len])) {
                 while (last_len < tokens.size() && all_space(tokens[tokens.size() - last_len - 1]))
                     ++last_len;
             }
