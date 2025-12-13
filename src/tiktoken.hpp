@@ -107,6 +107,12 @@ public:
 		return core_->encode_ordinary(text);
 	}
 
+	// Parallel encoding for large texts - splits text into chunks and encodes in parallel
+	// Use this for texts > 8KB for better performance on multi-core systems
+	std::vector<Rank> encode_ordinary_parallel(const std::string& text, std::size_t chunk_size = 4096) const {
+		return core_->encode_ordinary_parallel(text, chunk_size);
+	}
+
 	// Encodes a string; only the tokens in allowed_special are treated as special.
 	std::vector<Rank> encode(const std::string& text,
 							 const std::set<std::string>& allowed_special = {}) const {
