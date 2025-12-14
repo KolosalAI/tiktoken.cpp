@@ -91,7 +91,7 @@ auto toks = enc->encode("hello world");
 - With BPE: `./build/cpp_basic build/cl100k_base.tiktoken "hello world"`
 - Demo fallback (no args): `./build/cpp_basic`
 
-## Benchmark
+## Running Benchmarks
 
 Simple CLI to loop on `encode(text)` and report throughput:
 
@@ -111,6 +111,47 @@ Notes on performance
 - PCRE2 JIT is enabled automatically when available.
 - Hot-path lookups avoid per-match allocations.
 - Throughput depends strongly on the regex pattern and text; try Release builds.
+
+## Benchmark Results
+
+### Throughput Comparison (Tokens/sec)
+
+The following chart compares the encoding throughput of `tiktoken.cpp` (C++), `tiktoken` (Python), and Hugging Face `tokenizers` (Rust/Python bindings) across different text sizes.
+
+![Benchmark Comparison](assets/benchmark_comparison.png)
+
+**Legend:**
+*   **C++**: `tiktoken.cpp` (Optimized C++)
+*   **Py**: `tiktoken` (Original Python/Rust)
+*   **HF**: Hugging Face `tokenizers`
+
+### Detailed Data
+
+| Text Size | tiktoken.cpp (C++) | tiktoken (Python) | HF Tokenizers | Speedup (C++ vs Py) |
+| :--- | :--- | :--- | :--- | :--- |
+| **1KB** | ~4.8M | ~2.5M | ~0.9M | **1.9x** |
+| **4KB** | ~1.7M | ~3.8M | ~0.9M | 0.45x |
+| **16KB** | ~3.2M | ~4.1M | ~0.9M | 0.8x |
+| **64KB** | ~4.3M | ~3.7M | ~0.8M | **1.2x** |
+| **256KB** | ~8.0M | ~4.3M | ~0.7M | **1.9x** |
+| **1MB** | **~9.0M** | ~4.2M | ~0.7M | **2.1x** |
+
+### Multithreaded Throughput (MB/s)
+
+The following chart shows the throughput in MB/s for different batch scenarios across thread counts, comparing `tiktoken.cpp` (C++), `tiktoken` (Python), and Hugging Face `tokenizers`.
+
+![Benchmark Threads](assets/benchmark_threads.png)
+
+### Batch Processing (100KB Total)
+
+| Threads | tiktoken.cpp (Tokens/sec) |
+| :--- | :--- |
+| 1 | ~4.3M |
+| 4 | ~12.2M |
+| 8 | ~13.2M |
+| 16 | ~13.0M |
+
+`tiktoken.cpp` achieves **~13M tokens/sec** in batch mode, effectively saturating the CPU.
 
 ## Troubleshooting
 
