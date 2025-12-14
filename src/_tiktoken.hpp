@@ -1088,7 +1088,12 @@ inline std::vector<Rank> byte_pair_encode_fast(const U8 *piece, std::size_t len,
     Idx next_idx = parts[i].next;
     if (next_idx == INVALID || next_idx >= parts.size())
       return std::numeric_limits<Rank>::max();
-    auto it = ranks.find(lookup_vec(piece, parts[i].pos, parts[next_idx].pos));
+    
+    Idx next_next_idx = parts[next_idx].next;
+    if (next_next_idx == INVALID || next_next_idx >= parts.size())
+      return std::numeric_limits<Rank>::max();
+
+    auto it = ranks.find(lookup_vec(piece, parts[i].pos, parts[next_next_idx].pos));
     return (it != ranks.end()) ? it->second : std::numeric_limits<Rank>::max();
   };
 
@@ -1198,7 +1203,8 @@ inline std::vector<Rank> byte_pair_encode(const U8 *piece, std::size_t len,
   }
 
   // Fast path: check if entire piece is in vocabulary with hash pre-computation
-  if (len <= 32) { // Increased for better hit rate
+  if (len <= 32) // Increased for better hit rate
+  {
     std::size_t h = VecU8Hash::hash_bytes(piece, len);
 
     // Use thread-local cache for recent lookups
@@ -1341,11 +1347,19 @@ public:
 
     // For long texts, automatically use parallel processing
     // This gives 4-6x speedup for texts > 16KB
-    constexpr std::size_t PARALLEL_THRESHOLD = 16384; // 16KB
+    constexpr std::size_t PARALLEL_THRESHOLD = 4096; // 4KB
 
     if (text.size() > PARALLEL_THRESHOLD) {
-      return encode_ordinary_parallel(text, 8192);
+      return encode_ordinary_parallel(text, 4096);
     }
+
+    return encode_ordinary_sequential(text);
+  }
+
+  // Optimized encode_ordinary with automatic chunking for long texts
+  std::vector<Rank> encode_ordinary_sequential(const std::string &text) const {
+    if (TIKTOKEN_UNLIKELY(text.empty()))
+      return {};
 
     const Pcre2Regex &re = get_tl_regex_();
     std::vector<Rank> out;
@@ -1376,7 +1390,9 @@ public:
       const U8 *bytes = reinterpret_cast<const U8 *>(base + s);
       std::size_t len = e - s;
 
-      // Prefetch next match area
+        // DEBUG PRINT
+        // std::string piece(reinterpret_cast<const char*>(bytes), len);
+        // std::cout << "Piece: '" << piece << "'" << std::endl;      // Prefetch next match area
       if (e + 64 < text.size()) {
         TIKTOKEN_PREFETCH(base + e + 64);
       }
@@ -1493,13 +1509,12 @@ public:
                            std::size_t chunk_size = 8192) const {
     // Increased threshold for parallelization
     if (text.size() < chunk_size) {
-      return encode_ordinary(text);
+      return encode_ordinary_sequential(text);
     }
 
     // Calculate optimal number of chunks based on text size and thread count
     std::size_t hw_threads = std::max(1u, std::thread::hardware_concurrency());
-    std::size_t num_chunks =
-        std::min(hw_threads * 2, (text.size() + chunk_size - 1) / chunk_size);
+    std::size_t num_chunks = (text.size() + chunk_size - 1) / chunk_size;
     std::size_t actual_chunk_size = (text.size() + num_chunks - 1) / num_chunks;
 
     // Find safe split points (UTF-8 boundaries, prefer whitespace)
@@ -1540,7 +1555,7 @@ public:
     num_chunks = split_points.size() - 1;
 
     if (num_chunks <= 1) {
-      return encode_ordinary(text);
+      return encode_ordinary_sequential(text);
     }
 
     // Encode chunks in parallel using string_view to avoid copies
@@ -1559,7 +1574,7 @@ public:
           const char *start = text.data() + split_points[i];
           std::size_t len = split_points[i + 1] - split_points[i];
           std::string chunk(start, len);
-          chunk_results[i] = encode_ordinary(chunk);
+          chunk_results[i] = encode_ordinary_sequential(chunk);
         }
       }));
     }
